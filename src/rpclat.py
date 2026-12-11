@@ -1,19 +1,21 @@
 """Probe JSON-RPC endpoints for latency and block freshness.
 
-Network access is isolated in :func:`rpc_call`, so parsing, statistics and
-reporting stay testable without a live node.
+Network access is isolated in :func:`rpc_call`, so parsing, statistics,
+reporting and storage stay testable without a live node.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import statistics
 import sys
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_SAMPLES = 5
@@ -26,6 +28,19 @@ HEADER = (
     f"{'endpoint':<18} {'ok':<3} {'median':>8} {'min':>8} "
     f"{'max':>8} {'block':>10} {'age_s':>7}"
 )
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    ok INTEGER NOT NULL,
+    median_ms REAL,
+    block_number INTEGER,
+    block_age_s REAL,
+    error TEXT
+);
+"""
 
 
 class RpcError(Exception):
@@ -202,6 +217,52 @@ def result_to_dict(result: ProbeResult) -> dict:
     }
 
 
+def open_history(path: Path) -> sqlite3.Connection:
+    """Open (and create if needed) the sqlite history database."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(path)
+    connection.executescript(SCHEMA)
+    return connection
+
+
+def save_run(
+    connection: sqlite3.Connection,
+    results: list[ProbeResult],
+    created_at: str | None = None,
+) -> int:
+    """Append one row per endpoint and return how many rows were written."""
+    stamp = created_at or datetime.now(timezone.utc).isoformat(timespec="seconds")
+    rows = [
+        (
+            stamp,
+            result.name,
+            int(result.ok),
+            result.median_ms,
+            result.block_number,
+            result.block_age_s,
+            result.error,
+        )
+        for result in results
+    ]
+    with connection:
+        connection.executemany(
+            "INSERT INTO runs"
+            " (created_at, endpoint, ok, median_ms, block_number, block_age_s, error)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+    return len(rows)
+
+
+def recent_runs(connection: sqlite3.Connection, limit: int = 10) -> list[tuple]:
+    """Return the newest history rows, most recent first."""
+    cursor = connection.execute(
+        "SELECT created_at, endpoint, ok, median_ms FROM runs ORDER BY id DESC LIMIT ?",
+        (limit,),
+    )
+    return cursor.fetchall()
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Describe the command line interface."""
     parser = argparse.ArgumentParser(
@@ -224,6 +285,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"per-request timeout in seconds (default: {DEFAULT_TIMEOUT})",
     )
     parser.add_argument("--json", action="store_true", help="print results as JSON")
+    parser.add_argument("--db", type=Path, help="sqlite file used to keep a run history")
     return parser
 
 
@@ -249,6 +311,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps([result_to_dict(result) for result in results], indent=2))
     else:
         print(format_report(results))
+    if args.db:
+        connection = open_history(args.db)
+        try:
+            save_run(connection, results)
+        finally:
+            connection.close()
     return 0 if all(result.ok for result in results) else 1
 
 
